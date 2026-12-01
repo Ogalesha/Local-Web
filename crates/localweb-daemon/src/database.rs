@@ -176,6 +176,10 @@ where
     // while this request waited. Re-read its definition under the project lock
     // so queued work cannot run against a deleted project.
     let project = find_project(&paths, name)?;
+    // Locks are keyed by name, so a remove followed by an add of the same
+    // name would otherwise let queued work target the replacement project.
+    // The id is stable across edits and changes only on remove + add.
+    ensure_same_project(&queued, &project)?;
     if project.database == Database::None {
         return Err(LocalWebError::Config(format!(
             "{} has no database; database management is unavailable",
@@ -193,6 +197,21 @@ where
         .map_err(|error| {
             LocalWebError::Service(format!("database operation task failed: {error}"))
         })?
+}
+
+/// Rejects a queued database request whose project was removed and re-added.
+///
+/// Project mutations are serialized by name, not by identity, so a request
+/// that waited behind a `ProjectRemove` + `ProjectAdd` of the same name would
+/// otherwise silently operate on the replacement project.
+fn ensure_same_project(queued: &Project, current: &Project) -> Result<()> {
+    if queued.id == current.id {
+        return Ok(());
+    }
+    Err(LocalWebError::Config(format!(
+        "{} was removed and added again while the database request waited; run it again for the current project",
+        current.name
+    )))
 }
 
 fn require_confirmation(confirm: bool, action: &str) -> Result<()> {
@@ -3108,6 +3127,25 @@ mod tests {
             check_expansion(path, 1024, MAX_UNCOMPRESSED_BYTES + 1).is_err(),
             "oversized payload must be rejected"
         );
+    }
+
+    #[test]
+    fn queued_database_work_rejects_a_readded_project() {
+        let base = std::env::temp_dir().join(format!("localweb-db-id-{}", Uuid::new_v4()));
+        let paths = test_paths(&base);
+        let project = test_project(&paths);
+        ensure_same_project(&project, &project).unwrap();
+        let mut edited = project.clone();
+        edited.php = "8.4".into();
+        ensure_same_project(&project, &edited).unwrap();
+        let mut readded = project.clone();
+        readded.id = Uuid::new_v4();
+        let error = ensure_same_project(&project, &readded).unwrap_err();
+        assert!(
+            error.to_string().contains("removed and added again"),
+            "{error}"
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     fn test_paths(base: &Path) -> Paths {

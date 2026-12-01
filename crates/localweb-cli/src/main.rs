@@ -1035,6 +1035,8 @@ enum DaemonProbe {
     Restoring,
     /// No daemon answered the status probe.
     Unreachable,
+    /// The endpoint accepted the request but no reply arrived in time.
+    Unresponsive,
 }
 
 /// The least destructive action that satisfies `localweb start`.
@@ -1046,6 +1048,8 @@ enum StartAction {
     WaitForReady,
     /// Ask the service manager to replace or start the daemon.
     StartService,
+    /// The daemon is alive but not answering; restarting could interrupt it.
+    Report,
 }
 
 fn start_action(probe: DaemonProbe, restart: bool) -> StartAction {
@@ -1053,6 +1057,7 @@ fn start_action(probe: DaemonProbe, restart: bool) -> StartAction {
         (true, _) | (false, DaemonProbe::Unreachable) => StartAction::StartService,
         (false, DaemonProbe::Ready) => StartAction::AlreadyRunning,
         (false, DaemonProbe::Restoring) => StartAction::WaitForReady,
+        (false, DaemonProbe::Unresponsive) => StartAction::Report,
     }
 }
 
@@ -1060,7 +1065,10 @@ async fn probe_daemon(paths: &Paths) -> DaemonProbe {
     match tokio::time::timeout(Duration::from_secs(2), send_request(paths, Request::Status)).await {
         Ok(Ok(Response::Status(status))) if status.ready => DaemonProbe::Ready,
         Ok(Ok(Response::Status(_))) => DaemonProbe::Restoring,
-        _ => DaemonProbe::Unreachable,
+        Ok(Err(_)) => DaemonProbe::Unreachable,
+        // The connection was accepted but no status answer arrived (timeout or
+        // a different response), which means the daemon is alive but busy.
+        Ok(Ok(_)) | Err(_) => DaemonProbe::Unresponsive,
     }
 }
 
@@ -1071,6 +1079,14 @@ async fn start_daemon(paths: &Paths, restart: bool) -> Result<()> {
             return Ok(());
         }
         StartAction::WaitForReady => wait_for_daemon(paths).await?,
+        StartAction::Report => {
+            // The endpoint accepted the connection, so the daemon process is
+            // alive but busy or stuck. Restarting it would interrupt a long
+            // restore, so report it and let the user decide.
+            bail!(
+                "LocalWeb is running but didn't answer in time; try again in a moment or run `localweb start --restart`"
+            );
+        }
         StartAction::StartService => {
             // Restart so a stale daemon left behind by a package upgrade is
             // replaced when the caller asked for it or none is reachable.
@@ -2568,6 +2584,10 @@ mod tests {
         assert_eq!(
             start_action(DaemonProbe::Unreachable, false),
             StartAction::StartService
+        );
+        assert_eq!(
+            start_action(DaemonProbe::Unresponsive, false),
+            StartAction::Report
         );
         assert_eq!(
             start_action(DaemonProbe::Ready, true),

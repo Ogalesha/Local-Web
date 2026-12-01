@@ -112,6 +112,22 @@ impl CaPaths {
         Ok(())
     }
 
+    /// Whether the CA certificate and private key are present and match.
+    ///
+    /// Unlike [`Self::ensure_ca`], this never creates, repairs or replaces
+    /// material; it only reports whether the current pair is usable.
+    #[must_use]
+    pub fn ca_pair_is_valid(&self) -> bool {
+        match material_state(&self.cert, &self.key) {
+            Ok(MaterialState::Complete) => {}
+            _ => return false,
+        }
+        match (fs::read(&self.cert), fs::read_to_string(&self.key)) {
+            (Ok(cert), Ok(key)) => validate_ca(&cert, &key).is_ok(),
+            _ => false,
+        }
+    }
+
     /// Creates a CA-signed certificate for one validated DNS name.
     ///
     /// Leaf material is derived data: a key without its certificate or a
@@ -262,6 +278,19 @@ mod tests {
         assert!(ca.ensure_ca().is_err());
         assert!(!ca.key.exists());
         assert_eq!(fs::read(&ca.cert).unwrap(), certificate);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ca_pair_is_valid_distinguishes_missing_mismatched_and_valid() {
+        let (base, ca) = fixture();
+        assert!(!ca.ca_pair_is_valid(), "missing material is not valid");
+        ca.ensure_ca().unwrap();
+        assert!(ca.ca_pair_is_valid());
+        // A present but unrelated key must not read as valid just because both
+        // files exist; that is what `ensure_ca` refuses to overwrite.
+        fs::write(&ca.key, KeyPair::generate().unwrap().serialize_pem()).unwrap();
+        assert!(!ca.ca_pair_is_valid());
         fs::remove_dir_all(base).unwrap();
     }
 

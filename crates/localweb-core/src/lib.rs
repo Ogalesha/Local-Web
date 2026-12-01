@@ -1340,6 +1340,10 @@ pub enum Request {
     /// Validates and persists a new project.
     ProjectAdd(NewProject),
     /// Updates an existing project's editable runtime settings.
+    ///
+    /// Kept for protocol compatibility. Clients that can supply the snapshot
+    /// they edited should send `ProjectUpdateIfCurrent` so a concurrent change
+    /// is rejected instead of overwritten.
     ProjectUpdate {
         /// Project name.
         name: String,
@@ -1594,6 +1598,14 @@ pub struct CaStatus {
     /// Whether Chromium-family browsers accept the CA.
     #[serde(default)]
     pub browser_trusted: bool,
+    /// Whether the certificate and private key form a valid, matching pair.
+    ///
+    /// `exists` only reports that both files are present; a mismatched or
+    /// unreadable pair still needs repair before trust can be installed.
+    /// `None` means the pair is absent or the daemon predates this field, so
+    /// clients fall back to the presence and trust flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid: Option<bool>,
     /// Path of the CA certificate.
     pub certificate: PathBuf,
 }

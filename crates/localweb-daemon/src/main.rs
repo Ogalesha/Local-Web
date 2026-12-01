@@ -168,7 +168,10 @@ impl RunningState {
     }
 
     /// Records a set whose file write already succeeded.
-    fn set_committed(&mut self, active: BTreeSet<String>) {
+    ///
+    /// Only call this after [`Self::persist`] (or an equivalent write)
+    /// succeeded; it trusts the caller and never touches the file.
+    fn set_committed_after_write(&mut self, active: BTreeSet<String>) {
         self.replace_running(active);
         self.persistence = Persistence::Committed;
     }
@@ -209,13 +212,15 @@ struct State {
     /// status probe never waits for restoration to release this lock.
     operations: Mutex<()>,
     phase: std::sync::atomic::AtomicU8,
-    ready: AtomicBool,
     db_proxies: Mutex<BTreeMap<String, DbProxy>>,
     database_locks: Mutex<BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     cron_jobs: Mutex<BTreeMap<(String, usize), tokio::task::JoinHandle<()>>>,
     cron_last_minute: Mutex<BTreeMap<(String, usize), i64>>,
     /// A committed project mutation could not rewrite the derived gateway
     /// route table. Maintenance retries until the file and gateway catch up.
+    ///
+    /// Every writer runs while holding `operations`, which is what makes the
+    /// load-then-store sequence safe; a new writer must take that lock too.
     routes_dirty: AtomicBool,
     shutdown: watch::Sender<bool>,
 }
@@ -264,6 +269,21 @@ impl State {
             )),
         }
     }
+
+    /// Checks the phase gate for read-only requests.
+    ///
+    /// Reads never take the mutation lock: project files are replaced
+    /// atomically, so a reader sees either the previous or the next
+    /// definition. Restoration is included because project definitions are
+    /// final while it runs; a stopping daemon still rejects the read.
+    fn begin_read(&self) -> localweb_core::Result<()> {
+        match self.phase() {
+            DaemonPhase::Restoring | DaemonPhase::Serving => Ok(()),
+            DaemonPhase::Stopping | DaemonPhase::Stopped => Err(LocalWebError::Service(
+                "LocalWeb is stopping; start it again before reading project settings".into(),
+            )),
+        }
+    }
 }
 
 const fn daemon_phase(code: u8) -> DaemonPhase {
@@ -307,7 +327,6 @@ async fn main() -> Result<()> {
         running: Mutex::new(RunningState::new()),
         operations: Mutex::new(()),
         phase: std::sync::atomic::AtomicU8::new(DaemonPhase::Restoring as u8),
-        ready: AtomicBool::new(false),
         db_proxies: Mutex::new(BTreeMap::new()),
         cron_jobs: Mutex::new(BTreeMap::new()),
         cron_last_minute: Mutex::new(BTreeMap::new()),
@@ -329,6 +348,18 @@ async fn main() -> Result<()> {
             result = &mut startup, if restoring => {
                 restoring = false;
                 if let Err(error) = result {
+                    // A half-restored daemon must not leave units behind while
+                    // the service manager restarts it. Best effort only: the
+                    // next boot re-inventories every project-owned unit.
+                    let cleanup_state = Arc::clone(&state);
+                    let cleanup =
+                        tokio::task::spawn_blocking(move || shutdown_services(&cleanup_state))
+                            .await
+                            .map_err(|error| join_failed(&error))
+                            .and_then(std::convert::identity);
+                    if let Err(cleanup) = cleanup {
+                        error!(%cleanup, "could not clean up after a failed restoration");
+                    }
                     break Err(error);
                 }
                 tokio::spawn(cron_loop(Arc::clone(&state)));
@@ -409,7 +440,6 @@ async fn restore_services(
         error!(%error, "could not persist restored projects; will retry");
     }
     state.set_phase(DaemonPhase::Serving);
-    state.ready.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -500,10 +530,13 @@ async fn execute(request: Request, state: &Arc<State>) -> localweb_core::Result<
             let gateway_running = is_active("localweb-gateway");
             let gateway_endpoint = load_gateway_endpoint(&state.paths);
             let running = state.running.lock().await;
+            let phase = state.phase();
             Ok(Response::Status(Status {
                 daemon_running: true,
-                ready: state.ready.load(Ordering::Acquire),
-                phase: Some(state.phase()),
+                // Derived from the phase so the two wire fields can never
+                // disagree while restoration or shutdown is in flight.
+                ready: phase == DaemonPhase::Serving,
+                phase: Some(phase),
                 gateway_running,
                 gateway_bind_address: gateway_endpoint.map(|endpoint| endpoint.bind_address),
                 gateway_https_port: gateway_endpoint.map(|endpoint| endpoint.https_port),
@@ -515,7 +548,6 @@ async fn execute(request: Request, state: &Arc<State>) -> localweb_core::Result<
         Request::Shutdown => {
             let _operations = state.begin_operation().await?;
             state.set_phase(DaemonPhase::Stopping);
-            state.ready.store(false, Ordering::Release);
             cancel_all_cron(state).await;
             let proxies = std::mem::take(&mut *state.db_proxies.lock().await);
             for (_, proxy) in proxies {
@@ -530,15 +562,17 @@ async fn execute(request: Request, state: &Arc<State>) -> localweb_core::Result<
             };
             match result {
                 Ok(()) => {
-                    if let Err(error) = state
-                        .running
-                        .lock()
-                        .await
-                        .commit(&state.paths, BTreeSet::new())
+                    let mut running = state.running.lock().await;
+                    // One immediate retry closes the window where a crash could
+                    // restore projects the user just stopped; the maintenance
+                    // loop keeps retrying afterwards.
+                    if running.commit(&state.paths, BTreeSet::new()).is_err()
+                        && let Err(retry) = running.reconcile(&state.paths)
                     {
                         state.set_phase(DaemonPhase::Serving);
-                        state.ready.store(true, Ordering::Release);
-                        return Err(error);
+                        return Err(LocalWebError::Service(format!(
+                            "LocalWeb stopped its services but could not save the stopped state: {retry}; it will keep retrying"
+                        )));
                     }
                     state.set_phase(DaemonPhase::Stopped);
                     Ok(Response::Message(
@@ -549,7 +583,6 @@ async fn execute(request: Request, state: &Arc<State>) -> localweb_core::Result<
                     let active = state.running.lock().await.snapshot();
                     require_recovery(state, &active).await;
                     state.set_phase(DaemonPhase::Serving);
-                    state.ready.store(true, Ordering::Release);
                     error!(%error, "shutdown left services running; desired state was preserved");
                     Err(error)
                 }
@@ -656,18 +689,7 @@ async fn execute(request: Request, state: &Arc<State>) -> localweb_core::Result<
                 .flat_map(|project| [project.web_port, project.database_port])
                 .flatten()
                 .collect();
-            if let Some(port) = updated.web_port {
-                used.insert(port);
-            }
-            if services::database_service_port(updated.database).is_some()
-                && updated.database_port.is_none()
-            {
-                updated.database_port = Some(allocate_port(
-                    DATABASE_PORT_START,
-                    DATABASE_PORT_END,
-                    &used,
-                )?);
-            }
+            resolve_project_ports(&mut updated, &mut used, PortCheck::Persisted)?;
             let services = Services {
                 paths: &state.paths,
             };
@@ -768,7 +790,7 @@ async fn execute(request: Request, state: &Arc<State>) -> localweb_core::Result<
             Ok(Response::Message(format!("{name} is stopped")))
         }
         Request::ProjectEnvironment { name } => {
-            let _operations = state.begin_operation().await?;
+            state.begin_read()?;
             let project = find_project(&state.paths, &name)?;
             let services = Services {
                 paths: &state.paths,
@@ -805,11 +827,15 @@ async fn execute(request: Request, state: &Arc<State>) -> localweb_core::Result<
             let system_trusted =
                 exists && localweb_core::platform::TrustStore::detect()?.trusted(&ca.cert);
             let browser_trusted = exists && localweb_core::platform::browser_ca_trusted(&ca.cert);
+            // `None` when the pair is absent: there is nothing to repair yet,
+            // and the normal install flow should create it.
+            let valid = exists.then(|| ca.ca_pair_is_valid());
             Ok(Response::Ca(CaStatus {
                 exists,
                 trusted: system_trusted && browser_trusted,
                 system_trusted,
                 browser_trusted,
+                valid,
                 certificate: ca.cert,
             }))
         }
@@ -872,6 +898,12 @@ async fn restart_project(state: &Arc<State>, name: &str) -> localweb_core::Resul
     start_project_locked(state, name, StartMode::Start).await
 }
 
+/// Starts one project while the caller holds the `operations` lock.
+///
+/// The fast path returns early when the project is already recorded as
+/// running and every owned unit is active; it deliberately skips the HTTP
+/// health check, so `Start` on a broken-but-running app is a no-op and a
+/// `Restart` is required to re-validate it.
 async fn start_project_locked(
     state: &Arc<State>,
     name: &str,
@@ -961,7 +993,7 @@ async fn start_project_locked(
             rollback_start(state, &project, name, &old, fresh).await,
         ));
     }
-    state.running.lock().await.set_committed(next);
+    state.running.lock().await.set_committed_after_write(next);
     Ok(())
 }
 
@@ -1039,6 +1071,12 @@ async fn rollback_start(
     rollback
 }
 
+/// Marks projects that need a cleanup stop before they can start again.
+///
+/// The set is intentionally coarse: a failed rewrite may have restarted PHP
+/// or a shared web server, so every project sharing those services loses its
+/// known-good running state. Narrowing it would need per-service dependency
+/// tracking and many more edge cases.
 async fn require_recovery(state: &Arc<State>, names: &BTreeSet<String>) {
     for name in names {
         cancel_project_cron(state, name).await;
@@ -1176,8 +1214,15 @@ async fn stop_project_locked(state: &Arc<State>, name: &str) -> localweb_core::R
     stop_db_proxy(state, name).await;
     let mut running = state.running.lock().await;
     running.forget(name);
-    if let Err(error) = running.commit(&state.paths, active) {
-        error!(project = %name, %error, "could not persist stopped project; will retry");
+    // One immediate retry closes the window where a crash could restore a
+    // project the user just stopped; the maintenance loop keeps retrying.
+    if running.commit(&state.paths, active).is_err()
+        && let Err(retry) = running.reconcile(&state.paths)
+    {
+        error!(project = %name, %retry, "could not persist stopped project; will retry");
+        return Err(LocalWebError::Service(format!(
+            "{name} is stopped, but LocalWeb could not save that state: {retry}. It will retry automatically."
+        )));
     }
     Ok(())
 }
@@ -1529,11 +1574,21 @@ fn save_project(paths: &Paths, project: &Project) -> localweb_core::Result<()> {
     atomic_write(&paths.project_file(project.id), contents.as_bytes(), 0o600)
 }
 
-fn ensure_project_ports(paths: &Paths) -> localweb_core::Result<()> {
-    let projects = load_projects(paths)?;
+/// Whether an explicit port must also be free right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortCheck {
+    /// Reject a port another process already owns (used when adding a project).
+    Available,
+    /// Keep persisted ports even when a leftover `LocalWeb` unit still holds
+    /// them (used at boot and when editing an existing project).
+    Persisted,
+}
+
+/// Rejects duplicate ports before any allocation rewrites a project file.
+fn validate_project_ports(projects: &[Project]) -> localweb_core::Result<()> {
     let mut used_web = BTreeSet::new();
     let mut used_database = BTreeSet::new();
-    for project in &projects {
+    for project in projects {
         if let Some(port) = project.web_port
             && !used_web.insert(port)
         {
@@ -1559,32 +1614,27 @@ fn ensure_project_ports(paths: &Paths) -> localweb_core::Result<()> {
             "a web port is also assigned as a database port; edit the project configuration".into(),
         ));
     }
-    let mut used: BTreeSet<u16> = used_web.union(&used_database).copied().collect();
-    for mut project in projects {
-        let mut changed = false;
-        if project.web_port.is_none() {
-            let port = allocate_port(WEB_PORT_START, WEB_PORT_END, &used)?;
-            project.web_port = Some(port);
-            used.insert(port);
-            changed = true;
-        }
-        if services::database_service_port(project.database).is_some() {
-            if project.database_port.is_none() {
-                let port = allocate_port(DATABASE_PORT_START, DATABASE_PORT_END, &used)?;
-                project.database_port = Some(port);
-                used.insert(port);
-                changed = true;
-            }
-        } else if project.database_port.take().is_some() {
-            changed = true;
-        }
-        if project.web_port == project.database_port {
-            return Err(LocalWebError::Config(
-                "web and database ports must differ".into(),
-            ));
-        }
-        if changed {
-            save_project(paths, &project)?;
+    Ok(())
+}
+
+fn ensure_project_ports(paths: &Paths) -> localweb_core::Result<()> {
+    let mut projects = load_projects(paths)?;
+    validate_project_ports(&projects)?;
+    for index in 0..projects.len() {
+        // Resolve against the other projects only, so a project's own ports
+        // are never reported as a conflict. Resolved ports are written back
+        // into `projects` so later iterations see them.
+        let mut used: BTreeSet<u16> = projects
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .flat_map(|(_, project)| [project.web_port, project.database_port])
+            .flatten()
+            .collect();
+        let before = (projects[index].web_port, projects[index].database_port);
+        resolve_project_ports(&mut projects[index], &mut used, PortCheck::Persisted)?;
+        if (projects[index].web_port, projects[index].database_port) != before {
+            save_project(paths, &projects[index])?;
         }
     }
     Ok(())
@@ -1596,20 +1646,38 @@ fn assign_project_ports(projects: &[Project], project: &mut Project) -> localweb
         .flat_map(|item| [item.web_port, item.database_port])
         .flatten()
         .collect();
+    resolve_project_ports(project, &mut used, PortCheck::Available)
+}
+
+/// Resolves the direct web and database ports of one project against the
+/// ports owned by the other projects.
+///
+/// Existing ports are kept when unique; missing ports are allocated from the
+/// fixed `LocalWeb` ranges. `check` decides whether an explicitly provided port
+/// must also be bindable right now.
+fn resolve_project_ports(
+    project: &mut Project,
+    used: &mut BTreeSet<u16>,
+    check: PortCheck,
+) -> localweb_core::Result<()> {
     if let Some(port) = project.web_port {
         if used.contains(&port) {
             return Err(LocalWebError::Config(format!(
                 "web port {port} is already assigned to another project"
             )));
         }
-        if !port_available(port) {
+        if check == PortCheck::Available && !port_available(port) {
             return Err(LocalWebError::Config(format!(
                 "web port {port} is already in use"
             )));
         }
         used.insert(port);
     } else {
-        let port = allocate_port(WEB_PORT_START, WEB_PORT_END, &used)?;
+        // `used` only lists other projects, so reserve this project's own
+        // database port explicitly while choosing a web port.
+        let mut reserved = used.clone();
+        reserved.extend(project.database_port);
+        let port = allocate_port(WEB_PORT_START, WEB_PORT_END, &reserved)?;
         project.web_port = Some(port);
         used.insert(port);
     }
@@ -1620,13 +1688,17 @@ fn assign_project_ports(projects: &[Project], project: &mut Project) -> localweb
                     "database port {port} is already assigned to another project"
                 )));
             }
-            if !port_available(port) {
+            if check == PortCheck::Available && !port_available(port) {
                 return Err(LocalWebError::Config(format!(
                     "database port {port} is already in use"
                 )));
             }
+            used.insert(port);
         } else {
-            let port = allocate_port(DATABASE_PORT_START, DATABASE_PORT_END, &used)?;
+            // Likewise, keep the web port out of the database range choice.
+            let mut reserved = used.clone();
+            reserved.extend(project.web_port);
+            let port = allocate_port(DATABASE_PORT_START, DATABASE_PORT_END, &reserved)?;
             project.database_port = Some(port);
             used.insert(port);
         }
@@ -1722,6 +1794,10 @@ fn active_uses_database(
     })
 }
 
+/// Applies shared PHP, web server, and gateway configuration for `active`.
+///
+/// Callers must hold `operations`: `routes_dirty` is a read-modify-write flag
+/// shared with `sync_gateway_routes`.
 fn apply_services(state: &State, active: &BTreeSet<String>) -> localweb_core::Result<()> {
     let services = Services {
         paths: &state.paths,
@@ -1806,6 +1882,9 @@ fn apply_services(state: &State, active: &BTreeSet<String>) -> localweb_core::Re
 /// A failure schedules a maintenance retry; it must not turn an add or remove
 /// that already changed project files into an error. Returns whether the route
 /// file and any active gateway are current.
+///
+/// Callers must hold `operations` so the `routes_dirty` load-then-store
+/// cannot race another writer.
 async fn sync_gateway_routes(state: &Arc<State>) -> bool {
     let active = state.running.lock().await.snapshot();
     let force_gateway = state.routes_dirty.load(Ordering::Acquire);
@@ -2786,7 +2865,6 @@ mod tests {
             running: Mutex::new(RunningState::new()),
             operations: Mutex::new(()),
             phase: std::sync::atomic::AtomicU8::new(DaemonPhase::Serving as u8),
-            ready: AtomicBool::new(true),
             db_proxies: Mutex::new(BTreeMap::new()),
             database_locks: Mutex::new(BTreeMap::new()),
             cron_jobs: Mutex::new(BTreeMap::new()),
@@ -2831,7 +2909,6 @@ mod tests {
             running: Mutex::new(RunningState::new()),
             operations: Mutex::new(()),
             phase: std::sync::atomic::AtomicU8::new(DaemonPhase::Serving as u8),
-            ready: AtomicBool::new(true),
             db_proxies: Mutex::new(BTreeMap::new()),
             database_locks: Mutex::new(BTreeMap::new()),
             cron_jobs: Mutex::new(BTreeMap::new()),
@@ -3145,7 +3222,7 @@ mod tests {
         let file = paths.state.join("active-projects.json");
         fs::create_dir(&file).unwrap();
         let mut running = RunningState::new();
-        running.set_committed(BTreeSet::from(["demo".into()]));
+        running.set_committed_after_write(BTreeSet::from(["demo".into()]));
         assert!(running.commit(&paths, BTreeSet::new()).is_err());
         assert!(!running.contains("demo"));
         assert_eq!(running.persistence, Persistence::RetryNeeded);
@@ -3160,7 +3237,7 @@ mod tests {
     fn failed_stop_needs_recovery_instead_of_becoming_an_idempotent_start() {
         let (base, paths, _) = project_fixture();
         let mut running = RunningState::new();
-        running.set_committed(BTreeSet::from(["demo".into(), "other".into()]));
+        running.set_committed_after_write(BTreeSet::from(["demo".into(), "other".into()]));
         running
             .mark_recovery(&paths, &BTreeSet::from(["demo".into()]))
             .unwrap();
@@ -3171,7 +3248,7 @@ mod tests {
             load_desired_running(&paths).unwrap(),
             BTreeSet::from(["other".into()])
         );
-        running.set_committed(BTreeSet::from(["demo".into(), "other".into()]));
+        running.set_committed_after_write(BTreeSet::from(["demo".into(), "other".into()]));
         assert!(running.contains("demo"));
         assert!(!running.needs_recovery("demo"));
         fs::remove_dir_all(base).unwrap();
@@ -3186,7 +3263,6 @@ mod tests {
             running: Mutex::new(RunningState::new()),
             operations: Mutex::new(()),
             phase: std::sync::atomic::AtomicU8::new(DaemonPhase::Serving as u8),
-            ready: AtomicBool::new(true),
             db_proxies: Mutex::new(BTreeMap::new()),
             database_locks: Mutex::new(BTreeMap::new()),
             cron_jobs: Mutex::new(BTreeMap::new()),
@@ -3288,6 +3364,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn environment_read_skips_the_mutation_lock_but_respects_the_phase() {
+        let (base, paths, project) = project_fixture();
+        save_project(&paths, &project).unwrap();
+        let state = test_state(paths);
+        state.set_phase(DaemonPhase::Restoring);
+        let guard = state.operations.lock().await;
+        let environment = tokio::time::timeout(
+            Duration::from_secs(2),
+            dispatch(
+                Request::ProjectEnvironment {
+                    name: project.name.clone(),
+                },
+                &state,
+            ),
+        )
+        .await
+        .expect("a read must not wait for restoration");
+        assert!(matches!(environment, Response::Environment(_)));
+        state.set_phase(DaemonPhase::Stopping);
+        let rejected = dispatch(
+            Request::ProjectEnvironment {
+                name: project.name.clone(),
+            },
+            &state,
+        )
+        .await;
+        let Response::Error { message, .. } = rejected else {
+            panic!("a stopping daemon must reject reads");
+        };
+        assert!(message.contains("stopping"), "{message}");
+        drop(guard);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn startup_answers_status_while_mutations_wait_for_restoration() {
         let (base, paths, project) = project_fixture();
         let state = Arc::new(State {
@@ -3296,7 +3407,6 @@ mod tests {
             running: Mutex::new(RunningState::new()),
             operations: Mutex::new(()),
             phase: std::sync::atomic::AtomicU8::new(DaemonPhase::Restoring as u8),
-            ready: AtomicBool::new(false),
             db_proxies: Mutex::new(BTreeMap::new()),
             database_locks: Mutex::new(BTreeMap::new()),
             cron_jobs: Mutex::new(BTreeMap::new()),
@@ -3322,7 +3432,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(load_projects(&state.paths).unwrap(), Vec::<Project>::new());
         state.set_phase(DaemonPhase::Serving);
-        state.ready.store(true, Ordering::Release);
+        // `ready` is derived from the phase, so leaving restoration is enough;
+        // there is no separate flag to keep in sync.
+        let status = execute(Request::Status, &state).await.unwrap();
+        let Response::Status(status) = status else {
+            panic!("expected a status response");
+        };
+        assert!(status.ready);
+        assert_eq!(status.phase, Some(DaemonPhase::Serving));
         drop(guard);
         assert!(matches!(mutation.await.unwrap(), Response::Project(_)));
         assert_eq!(load_projects(&state.paths).unwrap().len(), 1);
@@ -3338,7 +3455,6 @@ mod tests {
             running: Mutex::new(RunningState::new()),
             operations: Mutex::new(()),
             phase: std::sync::atomic::AtomicU8::new(DaemonPhase::Serving as u8),
-            ready: AtomicBool::new(true),
             db_proxies: Mutex::new(BTreeMap::new()),
             database_locks: Mutex::new(BTreeMap::new()),
             cron_jobs: Mutex::new(BTreeMap::new()),
@@ -3413,6 +3529,64 @@ mod tests {
         project.database = localweb_core::Database::Mariadb;
         assign_project_ports(&[], &mut project).unwrap();
         assert_ne!(project.web_port, project.database_port);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn port_resolution_distinguishes_persisted_from_bindable_ports() {
+        let (base, _, mut project) = project_fixture();
+        project.database = localweb_core::Database::None;
+        // A port this process already owns must survive a boot/edit but be
+        // rejected when it is being assigned to a newly added project.
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = busy.local_addr().unwrap().port();
+        project.web_port = Some(port);
+        let mut used = BTreeSet::new();
+        resolve_project_ports(&mut project, &mut used, PortCheck::Persisted).unwrap();
+        assert_eq!(project.web_port, Some(port));
+        assert_eq!(used, BTreeSet::from([port]));
+
+        let mut candidate = project.clone();
+        let mut free = BTreeSet::new();
+        assert!(resolve_project_ports(&mut candidate, &mut free, PortCheck::Available).is_err());
+
+        // A port another project already owns is a conflict in either mode.
+        let mut taken = BTreeSet::from([port]);
+        assert!(resolve_project_ports(&mut candidate, &mut taken, PortCheck::Persisted).is_err());
+        assert_eq!(candidate.web_port, Some(port));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn allocated_database_port_avoids_the_projects_own_web_port() {
+        let (base, _, mut project) = project_fixture();
+        project.web_port = Some(DATABASE_PORT_START);
+        project.database = localweb_core::Database::Mariadb;
+        project.database_port = None;
+        let mut used = BTreeSet::new();
+        resolve_project_ports(&mut project, &mut used, PortCheck::Persisted).unwrap();
+        assert_eq!(project.web_port, Some(DATABASE_PORT_START));
+        assert!(project.database_port.is_some());
+        assert_ne!(project.database_port, project.web_port);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn duplicate_ports_are_reported_before_allocation() {
+        let (base, _, mut first) = project_fixture();
+        first.web_port = Some(WEB_PORT_START);
+        first.database_port = Some(WEB_PORT_START);
+        let error = validate_project_ports(&[first.clone()]).unwrap_err();
+        assert!(error.to_string().contains("must differ"), "{error}");
+        first.database_port = Some(DATABASE_PORT_START);
+        let mut second = first.clone();
+        second.id = uuid::Uuid::new_v4();
+        second.name = "second".into();
+        second.hostname = "second.test".into();
+        second.database_port = Some(DATABASE_PORT_START + 1);
+        second.web_port = Some(WEB_PORT_START);
+        let error = validate_project_ports(&[first, second]).unwrap_err();
+        assert!(error.to_string().contains("duplicate web port"), "{error}");
         fs::remove_dir_all(base).unwrap();
     }
 

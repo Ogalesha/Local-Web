@@ -278,6 +278,15 @@ enum ProjectTransition {
     Restarting,
 }
 
+/// Where a failed request came from, which changes how the daemon state reacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureSource {
+    /// The request never reached the daemon (transport failure or timeout).
+    Transport,
+    /// The daemon answered with a structured error.
+    Daemon,
+}
+
 enum TrayState {
     Uninitialized,
     Unavailable,
@@ -702,104 +711,15 @@ impl LocalWebApp {
         reason = "dispatch mirrors the daemon response variants"
     )]
     fn handle_response(&mut self, action: Action, result: Result<Response, String>) {
-        if matches!(
-            &action,
-            Action::StartProject | Action::StopProject | Action::RestartProject
-        ) && result.is_err()
-        {
-            self.project_transition = None;
-        }
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                match action {
-                    Action::RefreshStatus => {
-                        self.daemon = self.daemon.after_status_error();
-                        self.expire_startup();
-                    }
-                    Action::Shutdown => {
-                        self.daemon = self.daemon.after_stop_error();
-                        self.notice = Some(Notice::error(error));
-                    }
-                    Action::LoadProjects => {
-                        self.projects_error = Some(error);
-                        if self.requests.foreground_pending() == 0 {
-                            self.project_transition = None;
-                        }
-                    }
-                    Action::LoadCa => self.ca_error = Some(error),
-                    Action::LoadEnvironment(name) if self.details.as_ref() == Some(&name) => {
-                        self.environment_error = Some(error);
-                    }
-                    Action::LoadSnapshots(name) => {
-                        if self.database_for.as_deref() == Some(&name) {
-                            self.database_loaded = true;
-                            self.database_error = Some(error);
-                        }
-                    }
-                    action @ (Action::DatabaseCreate(_)
-                    | Action::DatabaseRestore(_)
-                    | Action::DatabaseDelete(_)
-                    | Action::DatabaseCleanup(_)
-                    | Action::DatabaseExport(_)
-                    | Action::DatabaseImport(_)) => {
-                        if action.database_project() == self.database_for.as_deref() {
-                            self.database_error = Some(error.clone());
-                        }
-                        self.notice = Some(Notice::error(error));
-                    }
-                    Action::UpdateProject(_) if self.view == View::EditProject => {
-                        self.form.error = Some(error);
-                    }
-                    _ => self.notice = Some(Notice::error(error)),
-                }
+                self.apply_error(action, error, FailureSource::Transport);
                 return;
             }
         };
         if let Response::Error { code, message } = response {
-            if matches!(
-                &action,
-                Action::StartProject | Action::StopProject | Action::RestartProject
-            ) {
-                self.project_transition = None;
-            }
-            if matches!(&action, Action::Shutdown) {
-                self.daemon = self.daemon.after_stop_rejected();
-            }
-            let error = format!("{code}: {message}");
-            match action {
-                Action::LoadProjects => {
-                    self.projects_error = Some(error);
-                    if self.requests.foreground_pending() == 0 {
-                        self.project_transition = None;
-                    }
-                }
-                Action::LoadCa => self.ca_error = Some(error),
-                Action::LoadEnvironment(name) if self.details.as_ref() == Some(&name) => {
-                    self.environment_error = Some(error);
-                }
-                Action::LoadSnapshots(name) => {
-                    if self.database_for.as_deref() == Some(&name) {
-                        self.database_loaded = true;
-                        self.database_error = Some(error);
-                    }
-                }
-                action @ (Action::DatabaseCreate(_)
-                | Action::DatabaseRestore(_)
-                | Action::DatabaseDelete(_)
-                | Action::DatabaseCleanup(_)
-                | Action::DatabaseExport(_)
-                | Action::DatabaseImport(_)) => {
-                    if action.database_project() == self.database_for.as_deref() {
-                        self.database_error = Some(error.clone());
-                    }
-                    self.notice = Some(Notice::error(error));
-                }
-                Action::UpdateProject(_) if self.view == View::EditProject => {
-                    self.form.error = Some(error);
-                }
-                _ => self.notice = Some(Notice::error(error)),
-            }
+            self.apply_error(action, format!("{code}: {message}"), FailureSource::Daemon);
             return;
         }
         let shutdown = matches!(&action, Action::Shutdown);
@@ -900,6 +820,10 @@ impl LocalWebApp {
                 action @ (Action::StartProject | Action::StopProject | Action::RestartProject),
                 Response::Message(_),
             ) => {
+                // The daemon reply is authoritative; the follow-up refresh
+                // only updates the data, it must not be what ends the row's
+                // transition state.
+                self.project_transition = None;
                 let message = match action {
                     Action::StartProject => self.lang.notice_project_started(),
                     Action::StopProject => self.lang.notice_project_stopped(),
@@ -929,6 +853,65 @@ impl LocalWebApp {
                     self.lang.notice_unexpected(&format!("{unexpected:?}")),
                 ));
             }
+        }
+    }
+
+    /// Applies one failed response, shared by transport failures and
+    /// daemon-reported errors.
+    ///
+    /// Only the lifecycle transitions differ: a transport failure while
+    /// shutting down is `Unavailable`, a rejected shutdown is still `Running`,
+    /// and a transport failure on a status probe makes the daemon
+    /// `Unavailable` while a structured error leaves it untouched.
+    fn apply_error(&mut self, action: Action, error: String, source: FailureSource) {
+        if matches!(
+            &action,
+            Action::StartProject | Action::StopProject | Action::RestartProject
+        ) {
+            self.project_transition = None;
+        }
+        if matches!(&action, Action::Shutdown) {
+            self.daemon = match source {
+                FailureSource::Transport => self.daemon.after_stop_error(),
+                FailureSource::Daemon => self.daemon.after_stop_rejected(),
+            };
+        }
+        match action {
+            Action::RefreshStatus if source == FailureSource::Transport => {
+                self.daemon = self.daemon.after_status_error();
+                self.expire_startup();
+            }
+            Action::LoadProjects => {
+                self.projects_error = Some(error);
+                if self.requests.foreground_pending() == 0 {
+                    self.project_transition = None;
+                }
+            }
+            Action::LoadCa => self.ca_error = Some(error),
+            Action::LoadEnvironment(name) if self.details.as_ref() == Some(&name) => {
+                self.environment_error = Some(error);
+            }
+            Action::LoadSnapshots(name) => {
+                if self.database_for.as_deref() == Some(&name) {
+                    self.database_loaded = true;
+                    self.database_error = Some(error);
+                }
+            }
+            action @ (Action::DatabaseCreate(_)
+            | Action::DatabaseRestore(_)
+            | Action::DatabaseDelete(_)
+            | Action::DatabaseCleanup(_)
+            | Action::DatabaseExport(_)
+            | Action::DatabaseImport(_)) => {
+                if action.database_project() == self.database_for.as_deref() {
+                    self.database_error = Some(error.clone());
+                }
+                self.notice = Some(Notice::error(error));
+            }
+            Action::UpdateProject(_) if self.view == View::EditProject => {
+                self.form.error = Some(error);
+            }
+            _ => self.notice = Some(Notice::error(error)),
         }
     }
 
@@ -1455,10 +1438,16 @@ impl LocalWebApp {
                 EnvironmentState::Unavailable
             }
         };
+        let ca_invalid = self.daemon_online()
+            && matches!(state, EnvironmentState::Ready)
+            && self.ca.as_ref().is_some_and(|ca| ca.valid == Some(false));
         let ca_untrusted = self.daemon_online()
             && matches!(state, EnvironmentState::Ready)
-            && self.ca.as_ref().is_some_and(|ca| !ca.trusted);
-        let (mark_icon, mark_bg, mark_text) = if ca_untrusted {
+            && self
+                .ca
+                .as_ref()
+                .is_some_and(|ca| !ca.trusted && ca.valid != Some(false));
+        let (mark_icon, mark_bg, mark_text) = if ca_invalid || ca_untrusted {
             (Icon::Warning, WARNING, Color32::WHITE)
         } else {
             match state {
@@ -1469,13 +1458,18 @@ impl LocalWebApp {
                 }
             }
         };
-        let ca_installable =
-            self.daemon_online() && self.ca.as_ref().is_some_and(|ca| ca.exists && !ca.trusted);
+        let ca_installable = self.daemon_online()
+            && self
+                .ca
+                .as_ref()
+                .is_some_and(|ca| ca.exists && !ca.trusted && ca.valid != Some(false));
         let (title, body) = if !self.daemon_online()
             && self.needs_setup()
             && state != EnvironmentState::Checking
         {
             (lang.setup_required(), lang.setup_body())
+        } else if ca_invalid {
+            (lang.ca_invalid_title(), lang.ca_invalid_body())
         } else if ca_untrusted {
             (lang.ca_callout_title(), lang.ca_callout_body())
         } else {
@@ -5093,6 +5087,23 @@ mod tests {
             matches!(app.project_transition.as_ref(), Some((name, ProjectTransition::Starting)) if name == "demo")
         );
         assert!(app.ca_error.is_some());
+    }
+
+    #[test]
+    fn confirmed_project_start_clears_the_transition_before_the_refresh() {
+        let mut app = LocalWebApp::state(None, Lang::English, None);
+        let mutation = app.requests.begin(None);
+        app.project_transition = Some(("demo".into(), ProjectTransition::Starting));
+        app.handle_response(
+            Action::StartProject,
+            Ok(Response::Message("started".into())),
+        );
+        // The confirmed mutation ends the row's transition immediately; the
+        // refresh it triggers only updates data.
+        assert!(app.project_transition.is_none());
+        assert!(app.requests.complete(mutation));
+        app.handle_response(Action::RefreshStatus, Err("offline".into()));
+        assert!(app.project_transition.is_none());
     }
 
     fn test_source(label: &str) -> PathBuf {
