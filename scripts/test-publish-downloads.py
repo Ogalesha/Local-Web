@@ -71,6 +71,13 @@ class DownloadsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             publisher.release_checks_ready([native | dict(id=12), mac], REPOSITORY, SHA, 10, True)
 
+    def test_missing_macos_smoke_run_requires_native_macos_evidence(self):
+        native = self.run_fixture()
+        self.assertTrue(publisher.release_checks_ready(
+            [native], REPOSITORY, SHA, 10, False, (), native_macos_ok=True))
+        self.assertFalse(publisher.release_checks_ready(
+            [native], REPOSITORY, SHA, 10, False, (), native_macos_ok=False))
+
     def test_runner_never_acquired_requires_an_unstarted_cancelled_job(self):
         def gh_for(payload):
             return lambda *args: json.dumps(payload)
@@ -131,6 +138,21 @@ class DownloadsTest(unittest.TestCase):
                 return json.dumps({"jobs": [{"name": "macOS installer (universal)", "conclusion": "success"}]})
             if "actions/runs/11/jobs" in url:
                 return json.dumps({"jobs": [{"conclusion": "cancelled", "steps": []}]})
+            raise AssertionError(args)
+
+        with patch.object(publisher, "gh", side_effect=gh), patch.object(publisher.time, "sleep") as sleep:
+            publisher.wait_for_release_checks(REPOSITORY, SHA, 10)
+        sleep.assert_not_called()
+
+    def test_publication_wait_accepts_a_deleted_macos_run(self):
+        native = self.run_fixture()
+
+        def gh(*args):
+            url = args[1]
+            if "actions/runs?head_sha=" in url:
+                return json.dumps({"workflow_runs": [native]})
+            if "actions/runs/10/jobs" in url:
+                return json.dumps({"jobs": [{"name": "macOS installer (universal)", "conclusion": "success"}]})
             raise AssertionError(args)
 
         with patch.object(publisher, "gh", side_effect=gh), patch.object(publisher.time, "sleep") as sleep:

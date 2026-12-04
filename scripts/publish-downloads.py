@@ -60,7 +60,8 @@ def digest(path):
     return result.hexdigest()
 
 
-def release_checks_ready(runs, repository, sha, build_id, current_build=False, substituted=()):
+def release_checks_ready(runs, repository, sha, build_id, current_build=False, substituted=(),
+                         native_macos_ok=False):
     trusted = [run for run in runs if (
         run.get("head_sha") == sha
         and (run.get("head_repository") or {}).get("full_name") == repository
@@ -72,6 +73,10 @@ def release_checks_ready(runs, repository, sha, build_id, current_build=False, s
     for workflow in REQUIRED_CHECKS:
         candidates = [run for run in trusted if run.get("path") == workflow]
         if not candidates:
+            if workflow == REQUIRED_CHECKS[1] and native_macos_ok:
+                print(f"::notice title=macOS smoke unavailable::No macOS smoke run exists for {sha}; "
+                      f"using the native macOS build.", flush=True)
+                continue
             return False
         run = max(candidates, key=lambda item: item["id"])
         if workflow == REQUIRED_CHECKS[0] and run["id"] != build_id:
@@ -144,12 +149,14 @@ def macos_smoke_substitute(repository, sha, runs, build_id):
 def wait_for_release_checks(repository, sha, build_id):
     current_build = (os.environ.get("GITHUB_WORKFLOW") == "Native packages and acceptance"
                      and os.environ.get("GITHUB_RUN_ID") == str(build_id))
+    native_macos = native_macos_passed(repository, build_id)
     for attempt in range(21):
         runs = json.loads(gh("api", f"repos/{repository}/actions/runs?head_sha={sha}&per_page=100"))
         workflow_runs = runs["workflow_runs"]
         substitute = macos_smoke_substitute(repository, sha, workflow_runs, build_id)
         substituted = (substitute,) if substitute else ()
-        if release_checks_ready(workflow_runs, repository, sha, build_id, current_build, substituted):
+        if release_checks_ready(workflow_runs, repository, sha, build_id, current_build, substituted,
+                                native_macos_ok=native_macos):
             print(f"Required release checks passed for {sha}", flush=True)
             return
         if attempt < 20:
