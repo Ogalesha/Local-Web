@@ -60,7 +60,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def release_checks_ready(runs, repository, sha, build_id, current_build=False):
+def release_checks_ready(runs, repository, sha, build_id, current_build=False, substituted=()):
     trusted = [run for run in runs if (
         run.get("head_sha") == sha
         and (run.get("head_repository") or {}).get("full_name") == repository
@@ -83,8 +83,62 @@ def release_checks_ready(runs, repository, sha, build_id, current_build=False):
         if run["status"] != "completed":
             return False
         if run.get("conclusion") != "success":
+            if run["id"] in substituted:
+                print(f"::notice title=macOS smoke unavailable::Run {run['id']} never started; "
+                      f"using the native macOS build for {sha}.", flush=True)
+                continue
             raise ValueError(f"Release blocked: {workflow} ended with {run.get('conclusion')}")
     return True
+
+
+def runner_never_acquired(repository, run_id):
+    """Whether a workflow run ended before any job ever started.
+
+    GitHub can fail to acquire a hosted runner ("The job was not acquired by
+    Runner of type hosted even after multiple attempts"); the job is then
+    cancelled with no executed steps. That is an infrastructure outage, not a
+    verdict on the commit.
+    """
+    jobs = json.loads(gh("api", f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100"))["jobs"]
+    return bool(jobs) and all(
+        job.get("conclusion") == "cancelled" and not job.get("steps") for job in jobs
+    )
+
+
+def native_macos_passed(repository, build_id):
+    """Whether the native build already ran clippy, tests and a smoke on macOS."""
+    jobs = json.loads(gh("api", f"repos/{repository}/actions/runs/{build_id}/jobs?per_page=100"))["jobs"]
+    return any(
+        job.get("name", "").startswith("macOS installer") and job.get("conclusion") == "success"
+        for job in jobs
+    )
+
+
+def macos_smoke_substitute(repository, sha, runs, build_id):
+    """Return the macOS smoke run id when its failure was runner acquisition.
+
+    The native workflow compiles, lints, tests and smoke-tests the same commit
+    on macOS. When the separate smoke workflow never got a runner, that native
+    evidence is at least as strong, so publication may proceed instead of
+    blocking every download until GitHub capacity recovers.
+    """
+    candidates = [run for run in runs if (
+        run.get("head_sha") == sha
+        and run.get("path") == REQUIRED_CHECKS[1]
+        and type(run.get("id")) is int and run["id"] > 0
+    )]
+    if not candidates:
+        return None
+    run = max(candidates, key=lambda item: item["id"])
+    # A re-run that is still pending must be awaited instead of being replaced
+    # by an older, never-started attempt.
+    if run.get("status") != "completed" or run.get("conclusion") not in ("cancelled", "failure"):
+        return None
+    if not runner_never_acquired(repository, run["id"]):
+        return None
+    if not native_macos_passed(repository, build_id):
+        return None
+    return run["id"]
 
 
 def wait_for_release_checks(repository, sha, build_id):
@@ -92,7 +146,10 @@ def wait_for_release_checks(repository, sha, build_id):
                      and os.environ.get("GITHUB_RUN_ID") == str(build_id))
     for attempt in range(21):
         runs = json.loads(gh("api", f"repos/{repository}/actions/runs?head_sha={sha}&per_page=100"))
-        if release_checks_ready(runs["workflow_runs"], repository, sha, build_id, current_build):
+        workflow_runs = runs["workflow_runs"]
+        substitute = macos_smoke_substitute(repository, sha, workflow_runs, build_id)
+        substituted = (substitute,) if substitute else ()
+        if release_checks_ready(workflow_runs, repository, sha, build_id, current_build, substituted):
             print(f"Required release checks passed for {sha}", flush=True)
             return
         if attempt < 20:

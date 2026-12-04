@@ -71,6 +71,72 @@ class DownloadsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             publisher.release_checks_ready([native | dict(id=12), mac], REPOSITORY, SHA, 10, True)
 
+    def test_runner_never_acquired_requires_an_unstarted_cancelled_job(self):
+        def gh_for(payload):
+            return lambda *args: json.dumps(payload)
+
+        with patch.object(publisher, "gh", side_effect=gh_for(
+                {"jobs": [{"conclusion": "cancelled", "steps": []}]})):
+            self.assertTrue(publisher.runner_never_acquired(REPOSITORY, 11))
+        with patch.object(publisher, "gh", side_effect=gh_for(
+                {"jobs": [{"conclusion": "failure", "steps": [{"name": "checkout"}]}]})):
+            self.assertFalse(publisher.runner_never_acquired(REPOSITORY, 11))
+        with patch.object(publisher, "gh", side_effect=gh_for({"jobs": []})):
+            self.assertFalse(publisher.runner_never_acquired(REPOSITORY, 11))
+
+    def test_macos_runner_outage_uses_native_macos_evidence(self):
+        native, mac = self.checks_fixture()
+        mac |= dict(conclusion="failure")
+        runs = [native, mac]
+        jobs = {
+            "actions/runs/10/jobs": {"jobs": [{"name": "macOS installer (universal)", "conclusion": "success"}]},
+            "actions/runs/11/jobs": {"jobs": [{"conclusion": "cancelled", "steps": []}]},
+        }
+
+        def gh(*args):
+            for needle, payload in jobs.items():
+                if needle in args[1]:
+                    return json.dumps(payload)
+            raise AssertionError(args)
+
+        with patch.object(publisher, "gh", side_effect=gh):
+            self.assertEqual(publisher.macos_smoke_substitute(REPOSITORY, SHA, runs, 10), 11)
+            self.assertTrue(publisher.release_checks_ready(runs, REPOSITORY, SHA, 10, False, (11,)))
+            with self.assertRaises(ValueError):
+                publisher.release_checks_ready(runs, REPOSITORY, SHA, 10, False, ())
+            # A different run id cannot be substituted.
+            with self.assertRaises(ValueError):
+                publisher.release_checks_ready(runs, REPOSITORY, SHA, 10, False, (99,))
+            # A pending re-run must be awaited, not bypassed by the old attempt.
+            rerun = mac | dict(id=12, status="in_progress", conclusion=None)
+            self.assertIsNone(publisher.macos_smoke_substitute(REPOSITORY, SHA, [native, mac, rerun], 10))
+        jobs["actions/runs/10/jobs"] = {"jobs": [{"name": "macOS installer (universal)", "conclusion": "failure"}]}
+        with patch.object(publisher, "gh", side_effect=gh):
+            self.assertIsNone(publisher.macos_smoke_substitute(REPOSITORY, SHA, runs, 10))
+        jobs["actions/runs/10/jobs"] = {"jobs": [{"name": "macOS installer (universal)", "conclusion": "success"}]}
+        jobs["actions/runs/11/jobs"] = {"jobs": [{"name": "Workspace compiles on Darwin", "conclusion": "failure",
+                                                  "steps": [{"name": "Workspace compiles on Darwin", "conclusion": "failure"}]}]}
+        with patch.object(publisher, "gh", side_effect=gh):
+            self.assertIsNone(publisher.macos_smoke_substitute(REPOSITORY, SHA, runs, 10))
+
+    def test_publication_wait_accepts_a_macos_runner_outage(self):
+        native, mac = self.checks_fixture()
+        mac |= dict(conclusion="failure")
+
+        def gh(*args):
+            url = args[1]
+            if "actions/runs?head_sha=" in url:
+                return json.dumps({"workflow_runs": [native, mac]})
+            if "actions/runs/10/jobs" in url:
+                return json.dumps({"jobs": [{"name": "macOS installer (universal)", "conclusion": "success"}]})
+            if "actions/runs/11/jobs" in url:
+                return json.dumps({"jobs": [{"conclusion": "cancelled", "steps": []}]})
+            raise AssertionError(args)
+
+        with patch.object(publisher, "gh", side_effect=gh), patch.object(publisher.time, "sleep") as sleep:
+            publisher.wait_for_release_checks(REPOSITORY, SHA, 10)
+        sleep.assert_not_called()
+
     def make_installers(self, root):
         names = ["localweb_0.1.3_amd64.deb", "localweb-0.1.3-1-x86_64.pkg.tar.zst",
                  "LocalWeb-0.1.3.pkg", "localweb-0.1.3-windows-x86_64.zip"]
