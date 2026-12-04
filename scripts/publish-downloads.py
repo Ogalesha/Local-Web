@@ -287,6 +287,9 @@ def publish(destination, notes_path, repository, sha):
         raise ValueError("A newer build is already published; keep the current downloads")
     ref = json.loads(gh("api", f"repos/{repository}/git/ref/tags/rolling"))
     old_sha = ref["object"]["sha"]
+    if previous_run and next_run and int(next_run[1]) == int(previous_run[1]) and old_sha == sha:
+        print(f"::notice title=Downloads unchanged::Build {next_run[1]} is already published.", flush=True)
+        return
     transaction = {"old_sha": old_sha, "old_body": release.get("body") or "",
                    "new_sha": sha, "new_body": notes,
                    "old_assets": [{"id": a["id"], "name": a["name"]} for a in release["assets"] if a["name"] in CURRENT_ASSETS],

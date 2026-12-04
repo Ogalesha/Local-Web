@@ -9,7 +9,7 @@ on:
       - scripts/test-publish-downloads.py
       - .github/workflows/publish-downloads.yml
   workflow_run:
-    workflows: [Native packages and acceptance]
+    workflows: [Native packages and acceptance, macOS smoke]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -24,7 +24,13 @@ permissions:
 
 jobs:
   publish:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       (github.event.workflow_run.path != '.github/workflows/macos-smoke.yml' ||
+        github.event.workflow_run.run_attempt > 1))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:

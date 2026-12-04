@@ -201,6 +201,17 @@ class DownloadsTest(unittest.TestCase):
             self.assertEqual(sum(name.startswith("previous-") for name in remote.by_name()), 5)
             self.assertIn("notes.txt", remote.by_name())
 
+    def test_republishing_the_same_verified_build_is_a_no_op(self):
+        with tempfile.TemporaryDirectory() as temp:
+            remote, output, notes = self.publication_fixture(Path(temp))
+            with patch.object(publisher.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), patch.object(publisher, "gh", side_effect=remote.gh):
+                publisher.publish(output, notes, REPOSITORY, SHA)
+                before = {asset["name"]: asset["id"] for asset in remote.assets.values()}
+                publisher.publish(output, notes, REPOSITORY, SHA)
+                after = {asset["name"]: asset["id"] for asset in remote.assets.values()}
+            self.assertEqual(before, after)
+            remote.assert_bundle(self, output, SHA, notes.read_text())
+
     def test_failed_staging_never_changes_public_downloads(self):
         with tempfile.TemporaryDirectory() as temp:
             remote, output, notes = self.publication_fixture(Path(temp))
